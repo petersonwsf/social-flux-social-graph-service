@@ -1,6 +1,6 @@
 # Arquitetura — social_graph_service
 
-Serviço do grafo social (seguir, seguidores, solicitações de contas privadas). Spring Boot 4 · Java 21 · PostgreSQL (banco
+Serviço do grafo social (seguir, seguidores, solicitações de contas privadas, bloqueio de usuários). Spring Boot 4 · Java 21 · PostgreSQL (banco
 próprio `social_graph`) · Flyway · RabbitMQ · resource server JWT RS256 · porta **8083**. Rotas, regras, eventos e
 configuração: [`../README.md`](../README.md). Plano e decisões: [`../../docs/plano-dominio-relacoes-grafo-social.md`](../../docs/plano-dominio-relacoes-grafo-social.md).
 
@@ -8,7 +8,7 @@ configuração: [`../README.md`](../README.md). Plano e decisões: [`../../docs/
 
 ```
 web (GraphController, Dtos, ApiError/ApiException, GlobalExceptionHandler)
-  └─► service (GraphService = regras · FollowWriter = transições + contadores + eventos · ProfileSyncService = cópia local)
+  └─► service (GraphService = regras · FollowWriter / BlockWriter = transições + contadores + eventos · ProfileSyncService = cópia local)
         ├─► domain (SnapshotRepository, FollowRepository — JdbcClient) ─► PostgreSQL
         └─► Outbox ─► OutboxRelay ─► RabbitMQ ─┬─► post_service (cópia das arestas: feed e privacidade)   (libs/socialflux-events; auditoria: libs/socialflux-audit → audit_outbox → audit-service)
                                                └─► outros consumidores (futuro: notificações)
@@ -29,7 +29,7 @@ social_graph_service/
     ├── main/java/com/socialflux/graph/
     │   ├── config/ domain/ service/ events/ security/ web/
     │   └── GraphServiceApplication.java
-    ├── main/resources/           application.yml e db/migration/ (V1 esquema; V2 remove `legacy_id`)
+    ├── main/resources/           application.yml e db/migration/ (V1 esquema; V2 remove `legacy_id`; V3 auditoria; V4 bloqueios)
     └── test/java/com/socialflux/graph/   testes de integração (+ support/)
 ```
 
@@ -55,6 +55,7 @@ social_graph_service/
 | `Edge.java` | Item de lista paginada: o usuário do outro lado e quando a relação/solicitação foi criada |
 | `Cursor.java` | Cursor opaco de paginação por chave (`created_at`, id), sem `OFFSET` |
 | `SnapshotRepository.java` | `user_snapshot`: leituras (com `FOR SHARE`/`FOR UPDATE` para fechar corridas) e escrita |
+| `BlockRepository.java` | `block`: trava de quem bloqueia, existência (um sentido e qualquer sentido), contagem, escrita, lista paginada de bloqueados e exclusão em lote (`purge`) |
 | `FollowRepository.java` | `follow`, `follow_request` e `follow_stats`: trava do par, estado, escrita, contadores (e a verificação/correção usada pelo reconciliador), listas paginadas, em comum, exclusão em lote (`purge`) |
 
 ### `service/`
@@ -64,6 +65,7 @@ social_graph_service/
 | `GraphService.java` | Regras: seguir/solicitar, deixar de seguir/cancelar, remover seguidor, aceitar/recusar, estado, contagens, listas (privacidade), em comum, limites; aprovar/recusar solicitação e remover seguidor gravam a auditoria na mesma transação (seguir/deixar de seguir não) |
 | `FollowWriter.java` | Transições de estado: muda as tabelas, ajusta os contadores e grava o evento no outbox, na mesma transação |
 | `ProfileSyncService.java` | Aplica `profile.*` na cópia local; aceita pendentes quando a conta vira pública; apaga o grafo de contas excluídas |
+| `BlockWriter.java` | Transições do bloqueio: grava/apaga a linha e o `block.created.v1` / `block.removed.v1` no outbox, na mesma transação |
 | `RateLimiter.java` | Limite de ações por usuário em janela deslizante, em memória |
 | `CounterReconciler.java` | Rotina agendada (e chamável à mão) que recalcula por `count(*)` os contadores de `follow_stats` e corrige os que divergem, uma transação curta por usuário com a linha travada |
 
@@ -100,6 +102,7 @@ social_graph_service/
 | `application.yml` | Propriedades ligadas às variáveis de ambiente |
 | `db/migration/V1__social_graph.sql` | `user_snapshot`, `follow`, `follow_request`, `follow_stats`, `outbox_event`, `processed_message` e os índices das listas por cursor |
 | `db/migration/V2__remove_legacy_id.sql` | Remove `user_snapshot.legacy_id`: as rotas aceitam só UUID |
+| `db/migration/V4__block.sql` | `block` (PK `(blocker_id, blocked_id)`, `block_id` UUIDv7 único) e os índices da lista e do sentido contrário |
 | `db/migration/V3__audit_outbox.sql` | Tabela `audit_outbox` (auditoria central: eventos pendentes de envio ao audit-service, com tentativas e falhas) |
 
 ## Testes (`src/test`)
@@ -108,6 +111,7 @@ social_graph_service/
 | --- | --- |
 | `FollowFlowTest` | Seguir/solicitar/aceitar/recusar/cancelar/remover, idempotência, contadores, validações, só UUID na URL, ator sem perfil, eventos no outbox sem dado pessoal |
 | `SecurityTest` | Sem token/audiência errada/expirado/serviço, IDOR em cada rota, ator só do token, `privado` do banco, listas de conta privada, CSRF, usuário inexistente |
+| `BlockFlowTest` / `BlockLimitsTest` | Bloquear desfaz vínculos e solicitações nos dois sentidos, 404 uniforme em qualquer sentido, listas de terceiros, idempotência, desbloqueio, bloqueio mútuo, ids e eventos sem dado pessoal, lista paginada, exclusão de conta, auditoria, segurança; limite de 500 (corrida incluída) e rate limit |
 | `ListsTest` | Paginação por cursor (ordem, sem repetição, estável com inserção), busca por username/nome nas listas (entre páginas, caixa, curingas como texto, limite de tamanho, privacidade), solicitações por direção, em comum |
 | `AuditTest` | Auditoria central: aprovar/recusar solicitação e remover seguidor; seguir, deixar de seguir e operações sem efeito não geram evento |
 | `ProfileSyncTest` | Cópia local por eventos (duplicado, antigo, desconhecido), privado→público aceita pendentes, exclusão de conta, túmulo |

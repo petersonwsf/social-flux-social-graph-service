@@ -38,6 +38,8 @@ public class FollowWriter {
 
     public static final String REASON_UNFOLLOW = "UNFOLLOW";
     public static final String REASON_REMOVED_BY_FOLLOWEE = "REMOVED_BY_FOLLOWEE";
+    /** Um dos dois bloqueou o outro: os vínculos entre eles são desfeitos nos dois sentidos. */
+    public static final String REASON_BLOCKED = "BLOCKED";
 
     public static final String FOLLOW_CREATED = "follow.created.v1";
     public static final String FOLLOW_REMOVED = "follow.removed.v1";
