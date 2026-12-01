@@ -67,6 +67,32 @@ public class GraphController {
         return ResponseEntity.noContent().build();
     }
 
+    // ------------------------------------------------------------------ bloqueios
+
+    /**
+     * Bloquear. 201 se bloqueou agora; 200 se já estava bloqueado (idempotente). Os dois deixam de se ver; só quem bloqueou
+     * enxerga o bloqueio e pode desfazê-lo.
+     */
+    @PutMapping("/bloqueios/{usuario}")
+    ResponseEntity<StateView> block(@PathVariable String usuario, @AuthenticationPrincipal Jwt jwt) {
+        boolean created = graph.block(actor(jwt), UserRef.parse(usuario));
+        return ResponseEntity.status(created ? HttpStatus.CREATED : HttpStatus.OK).body(new StateView("BLOQUEADO"));
+    }
+
+    /** Desbloquear. 204, também quando não havia bloqueio. Os vínculos desfeitos pelo bloqueio não voltam. */
+    @DeleteMapping("/bloqueios/{usuario}")
+    ResponseEntity<Void> unblock(@PathVariable String usuario, @AuthenticationPrincipal Jwt jwt) {
+        graph.unblock(actor(jwt), UserRef.parse(usuario));
+        return ResponseEntity.noContent().build();
+    }
+
+    /** Os usuários que EU bloqueei (a única tela em que um bloqueado ainda aparece). */
+    @GetMapping("/bloqueios")
+    PageView blocked(@RequestParam(required = false) String cursor, @RequestParam(required = false) Integer limite,
+                     @AuthenticationPrincipal Jwt jwt) {
+        return PageView.of(graph.blockedUsers(actor(jwt), cursor, limite));
+    }
+
     // ------------------------------------------------------------------ solicitações (contas privadas)
 
     @GetMapping("/solicitacoes")
@@ -101,8 +127,8 @@ public class GraphController {
     }
 
     @GetMapping("/{usuario}/contagens")
-    CountsView counts(@PathVariable String usuario) {
-        FollowRepository.Counts counts = graph.counts(UserRef.parse(usuario));
+    CountsView counts(@PathVariable String usuario, @AuthenticationPrincipal Jwt jwt) {
+        FollowRepository.Counts counts = graph.counts(actor(jwt), UserRef.parse(usuario));
         return new CountsView(counts.followers(), counts.following());
     }
 

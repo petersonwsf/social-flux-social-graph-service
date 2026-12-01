@@ -1,7 +1,7 @@
 # social_graph_service
 
 Serviço do **grafo social** do Social Flux: quem segue quem, solicitações para contas privadas, seguidores/seguidos
-paginados, contagens e seguidores em comum.
+paginados, contagens, seguidores em comum e **bloqueio de usuários**.
 Spring Boot 4 · Java 21 · PostgreSQL (banco próprio) · Flyway · RabbitMQ (outbox/inbox) · resource server JWT RS256.
 
 Plano, análise SQL × NoSQL e decisões D1–D14: [`../docs/plano-dominio-relacoes-grafo-social.md`](../docs/plano-dominio-relacoes-grafo-social.md).
@@ -42,6 +42,9 @@ Todas exigem token de usuário. Nenhuma tem corpo. Erros: `{ "mensagem", "sucess
 | `GET /solicitacoes/enviadas?cursor=&limite=` | Solicitações que **eu enviei** |
 | `POST /solicitacoes/{usuario}/aceitar` | Aceitar a solicitação de `{usuario}` (só existe solicitação dirigida a mim). `204` |
 | `DELETE /solicitacoes/{usuario}` | Recusar. `204` (não deixa rastro: é possível pedir de novo) |
+| `PUT /bloqueios/{usuario}` | Bloquear. `201 {estado:"BLOQUEADO"}`; repetir devolve `200` (idempotente). Veja *Bloqueio* abaixo |
+| `DELETE /bloqueios/{usuario}` | Desbloquear. `204`, também quando não havia bloqueio. Os vínculos desfeitos pelo bloqueio **não voltam** |
+| `GET /bloqueios?cursor=&limite=` | Quem **eu** bloqueei (mais recentes primeiro): `{ itens, proximoCursor }`. É a única tela em que um bloqueado ainda aparece |
 
 Listas: `{ itens: [{ usuario: { id (UUID), username, nome, foto_perfil, foto_url, privado }, desde }], proximoCursor }`.
 `limite` padrão 20, máximo 100; o cursor é opaco (paginação por chave, sem `OFFSET`: estável mesmo que entrem/saiam itens).
@@ -49,7 +52,7 @@ O item de usuário **nunca** tem dado pessoal.
 
 Códigos de erro: `usuario_nao_encontrado` 404 · `seguir_a_si_mesmo` 422 · `conta_privada` 403 · `solicitacao_nao_encontrada` 404 ·
 `limite_seguidos` 422 · `limite_solicitacoes` 422 · `muitas_requisicoes` 429 (com `Retry-After`) · `parametro_invalido` 400 ·
-`origem_invalida` 403 (CSRF) · `perfil_indisponivel` 503 · `unauthorized` 401 · `forbidden` 403.
+`bloquear_a_si_mesmo` 422 · `limite_bloqueios` 422 · `origem_invalida` 403 (CSRF) · `perfil_indisponivel` 503 · `unauthorized` 401 · `forbidden` 403.
 
 ## Regras
 
@@ -58,10 +61,26 @@ Códigos de erro: `usuario_nao_encontrado` 404 · `seguir_a_si_mesmo` 422 · `co
 | Público × privado | Alvo público: segue direto. Alvo privado: solicitação pendente até o dono aceitar |
 | Conta vira **pública** | Todas as solicitações pendentes são aceitas automaticamente, com `follow.created.v1` e `origin = AUTO_ON_PUBLIC` (D5) |
 | Conta vira **privada** | Quem já segue continua seguindo; novos seguidores precisam de solicitação |
-| Conta **excluída** (`profile.deleted.v1`) | Apaga arestas e solicitações dos dois lados e corrige os contadores de quem ficou. Não gera eventos por aresta |
+| Conta **excluída** (`profile.deleted.v1`) | Apaga arestas, solicitações e bloqueios dos dois lados e corrige os contadores de quem ficou. Não gera eventos por aresta |
 | Contadores | `seguidores`, `seguidos` e `pendentes` ficam em `follow_stats`, mudam na mesma transação de cada escrita e são **conferidos por uma rotina agendada** (abaixo) |
-| Limites (D8) | `GRAPH_FOLLOW_RATE_PER_HOUR` (60 ações de seguir/deixar de seguir por hora), `GRAPH_MAX_FOLLOWING` (7.500), `GRAPH_MAX_PENDING_SENT` (1.000) |
-| Concorrência | Toda escrita trava o par (advisory lock) e a linha do usuário em modo compartilhado; contadores mudam na mesma transação |
+| Limites (D8) | `GRAPH_FOLLOW_RATE_PER_HOUR` (60 ações de seguir/deixar de seguir por hora), `GRAPH_MAX_FOLLOWING` (7.500), `GRAPH_MAX_PENDING_SENT` (1.000), `GRAPH_MAX_BLOCKS` (500 bloqueios ativos por usuário), `GRAPH_BLOCK_RATE_PER_HOUR` (60 ações de bloquear/desbloquear por hora) |
+| Concorrência | Toda escrita trava o par (advisory lock) e a linha do usuário em modo compartilhado; contadores mudam na mesma transação. Bloquear trava antes os bloqueios de quem bloqueia (sempre nesta ordem, sem impasse), para o limite não ser ultrapassado por corrida |
+
+## Bloqueio
+
+`A` bloqueia `B`: o efeito é **simétrico** (nenhum dos dois vê o outro), mas só `A` enxerga o bloqueio e pode desfazê-lo.
+
+- **Na mesma transação** do `PUT`: grava a linha em `block`, apaga os vínculos `A→B` e `B→A` e as solicitações pendentes nos dois sentidos,
+  ajusta os contadores e grava no outbox os eventos (`follow.removed.v1` com `reason = BLOCKED`, `follow.request-cancelled.v1`,
+  `follow.request-rejected.v1` e `block.created.v1`).
+- **404 uniforme:** com bloqueio em **qualquer sentido**, seguir, `estado`, `contagens`, `seguidores`, `seguidos` e `em-comum` do outro
+  respondem `404 usuario_nao_encontrado`, idêntico ao de um usuário inexistente (ninguém descobre que foi bloqueado).
+  Consultar a si mesmo nunca é bloqueio.
+- **Listas de terceiros** (seguidores/seguidos de outra pessoa): quem tem bloqueio com quem consulta não aparece. O contador de
+  `contagens` do terceiro continua global (pode incluir quem a lista esconde).
+- **Bloquear quem já bloqueou você** é permitido (um 404 revelaria o bloqueio) e continua valendo depois que o outro desbloquear.
+- **Conta excluída:** os bloqueios dos dois lados são apagados, sem evento por linha.
+- Auditoria: `USER_BLOCKED` e `USER_UNBLOCKED` (só quando algo mudou).
 
 ## Reconciliador de contadores
 
@@ -85,10 +104,17 @@ Os payloads só têm ids e datas — **nunca** dados pessoais.
 | Evento | Quando | `data` |
 | --- | --- | --- |
 | `follow.created.v1` | passou a seguir | `relationId, followerId, followeeId, origin (DIRECT\|REQUEST_ACCEPTED\|AUTO_ON_PUBLIC), createdAt` |
-| `follow.removed.v1` | deixou de seguir / foi removido | `relationId, followerId, followeeId, reason (UNFOLLOW\|REMOVED_BY_FOLLOWEE)` |
+| `follow.removed.v1` | deixou de seguir / foi removido | `relationId, followerId, followeeId, reason (UNFOLLOW\|REMOVED_BY_FOLLOWEE\|BLOCKED)` |
 | `follow.requested.v1` | solicitação criada | `requestId, requesterId, targetId, requestedAt` |
 | `follow.request-cancelled.v1` | o solicitante desistiu | `requestId, requesterId, targetId` |
 | `follow.request-rejected.v1` | o alvo recusou | `requestId, requesterId, targetId` |
+| `block.created.v1` | bloqueio criado | `blockId, blockerId, blockedId, createdAt` |
+| `block.removed.v1` | bloqueio desfeito | `blockId, blockerId, blockedId` |
+
+`block.*`: o agregado é o bloqueio (`blockId`, UUIDv7, **novo a cada bloqueio**; o `removed` repete o id do `created` que desfaz) e
+`aggregateVersion` é sempre 1. Quem consome guarda só o bloqueio mais recente do par (compara os UUIDv7) e usa túmulo para o
+`removed` que chega antes do `created`. Ao bloquear, os vínculos desfeitos saem como `follow.removed.v1` com `reason = BLOCKED`
+(valor novo, aditivo no `.v1`).
 
 Consome (fila `social-graph.profile-events`, ligação `profile.#`, idempotente por inbox e por `aggregateVersion`):
 `profile.created.v1` e `profile.updated.v1` (upsert da cópia local), `profile.privacy-changed.v1` e `profile.deleted.v1`.

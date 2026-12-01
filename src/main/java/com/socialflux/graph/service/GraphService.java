@@ -3,6 +3,7 @@ package com.socialflux.graph.service;
 import com.socialflux.audit.AuditEntry;
 import com.socialflux.audit.AuditRecorder;
 import com.socialflux.graph.config.GraphProperties;
+import com.socialflux.graph.domain.BlockRepository;
 import com.socialflux.graph.domain.Cursor;
 import com.socialflux.graph.domain.Edge;
 import com.socialflux.graph.domain.FollowRepository;
@@ -52,16 +53,21 @@ public class GraphService {
 
     private final SnapshotRepository snapshots;
     private final FollowRepository follows;
+    private final BlockRepository blocks;
     private final FollowWriter writer;
+    private final BlockWriter blockWriter;
     private final RateLimiter rateLimiter;
     private final GraphProperties.Limits limits;
     private final AuditRecorder audit;
 
-    public GraphService(SnapshotRepository snapshots, FollowRepository follows, FollowWriter writer,
-                        RateLimiter rateLimiter, GraphProperties properties, AuditRecorder audit) {
+    public GraphService(SnapshotRepository snapshots, FollowRepository follows, BlockRepository blocks,
+                        FollowWriter writer, BlockWriter blockWriter, RateLimiter rateLimiter,
+                        GraphProperties properties, AuditRecorder audit) {
         this.snapshots = snapshots;
         this.follows = follows;
+        this.blocks = blocks;
         this.writer = writer;
+        this.blockWriter = blockWriter;
         this.rateLimiter = rateLimiter;
         this.limits = properties.limits();
         this.audit = audit;
@@ -79,6 +85,7 @@ public class GraphService {
         }
         rateLimit(actorId);
         follows.lockPair(actorId, target.userId());
+        requireNotBlocked(actorId, target);
 
         if (follows.isFollowing(actorId, target.userId())) {
             return new FollowResult(RelationState.SEGUINDO, false);
@@ -146,11 +153,64 @@ public class GraphService {
                 .target("USER", requester.userId()));
     }
 
+    // ------------------------------------------------------------------ bloqueio
+
+    /**
+     * Bloquear. Efeito simétrico: os dois deixam de se ver (as demais rotas respondem 404, como se o outro não existisse), os
+     * vínculos e as solicitações entre eles nos dois sentidos são desfeitos e os serviços que consomem os eventos escondem o
+     * conteúdo. Só quem bloqueou enxerga o bloqueio (na lista) e pode desfazê-lo. Devolve {@code false} se já estava bloqueado
+     * (idempotente). Bloquear quem já bloqueou você é permitido (senão o 404 revelaria o bloqueio) e fica valendo depois que o
+     * outro desbloquear.
+     */
+    @Transactional
+    public boolean block(UUID actorId, UserRef ref) {
+        UserSnapshot actor = requireActor(actorId);
+        UserSnapshot target = resolveActive(ref, true);
+        if (actor.userId().equals(target.userId())) {
+            throw ApiException.unprocessable("bloquear_a_si_mesmo", "Você não pode bloquear a si mesmo");
+        }
+        blockRateLimit(actorId);
+        blocks.lockBlocker(actorId);   // sempre antes da trava do par: ordem única, sem impasse
+        follows.lockPair(actorId, target.userId());
+        if (blocks.exists(actorId, target.userId())) {
+            return false;
+        }
+        if (blocks.count(actorId) >= limits.maxBlocks()) {
+            throw ApiException.unprocessable("limite_bloqueios",
+                    "Você atingiu o limite de usuários bloqueados. Desbloqueie alguém para bloquear outro.");
+        }
+        writer.removeFollow(actorId, target.userId(), FollowWriter.REASON_BLOCKED);
+        writer.removeFollow(target.userId(), actorId, FollowWriter.REASON_BLOCKED);
+        writer.cancelRequest(actorId, target.userId());
+        writer.rejectRequest(target.userId(), actorId);
+        blockWriter.addBlock(actorId, target.userId());
+        audit.inTransaction(AuditEntry.success("USER_BLOCKED").actor(actorId).target("USER", target.userId()));
+        return true;
+    }
+
+    /** Desbloquear. Os vínculos desfeitos pelo bloqueio NÃO voltam. Sem bloqueio, não faz nada (idempotente). */
+    @Transactional
+    public void unblock(UUID actorId, UserRef ref) {
+        UserSnapshot target = resolveAny(ref, userNotFound());
+        blockRateLimit(actorId);
+        follows.lockPair(actorId, target.userId());
+        if (blockWriter.removeBlock(actorId, target.userId())) {
+            audit.inTransaction(AuditEntry.success("USER_UNBLOCKED").actor(actorId).target("USER", target.userId()));
+        }
+    }
+
+    /** Usuários que o usuário logado bloqueou, mais recentes primeiro. */
+    @Transactional(readOnly = true)
+    public Page blockedUsers(UUID actorId, String cursor, Integer limit) {
+        return page(blocks.blocked(actorId, Cursor.decode(cursor), pageSize(limit) + 1), pageSize(limit));
+    }
+
     // ------------------------------------------------------------------ leitura
 
     @Transactional(readOnly = true)
     public Relationship relationship(UUID actorId, UserRef ref) {
         UserSnapshot target = resolveActive(ref, false);
+        requireNotBlocked(actorId, target);
         UUID other = target.userId();
         if (other.equals(actorId)) {
             return new Relationship(RelationState.NENHUM, false, false);
@@ -161,8 +221,10 @@ public class GraphService {
     }
 
     @Transactional(readOnly = true)
-    public FollowRepository.Counts counts(UserRef ref) {
-        return follows.counts(resolveActive(ref, false).userId());
+    public FollowRepository.Counts counts(UUID viewerId, UserRef ref) {
+        UserSnapshot target = resolveActive(ref, false);
+        requireNotBlocked(viewerId, target);
+        return follows.counts(target.userId());
     }
 
     /**
@@ -172,22 +234,23 @@ public class GraphService {
     @Transactional(readOnly = true)
     public Page followers(UUID viewerId, UserRef ref, String search, String cursor, Integer limit) {
         UserSnapshot target = resolveListable(viewerId, ref);
-        return page(follows.followers(target.userId(), likePattern(search), Cursor.decode(cursor), pageSize(limit) + 1),
-                pageSize(limit));
+        return page(follows.followers(target.userId(), viewerId, likePattern(search), Cursor.decode(cursor),
+                pageSize(limit) + 1), pageSize(limit));
     }
 
     /** Quem {@code ref} segue. Mesma regra de privacidade e de busca dos seguidores. */
     @Transactional(readOnly = true)
     public Page following(UUID viewerId, UserRef ref, String search, String cursor, Integer limit) {
         UserSnapshot target = resolveListable(viewerId, ref);
-        return page(follows.following(target.userId(), likePattern(search), Cursor.decode(cursor), pageSize(limit) + 1),
-                pageSize(limit));
+        return page(follows.following(target.userId(), viewerId, likePattern(search), Cursor.decode(cursor),
+                pageSize(limit) + 1), pageSize(limit));
     }
 
     /** Quem o usuário logado segue e também segue {@code ref} (D6: qualquer usuário logado pode ver). */
     @Transactional(readOnly = true)
     public Mutual mutual(UUID viewerId, UserRef ref, Integer limit) {
         UserSnapshot target = resolveActive(ref, false);
+        requireNotBlocked(viewerId, target);
         if (target.userId().equals(viewerId)) {
             return new Mutual(List.of(), 0);
         }
@@ -212,6 +275,7 @@ public class GraphService {
 
     private UserSnapshot resolveListable(UUID viewerId, UserRef ref) {
         UserSnapshot target = resolveActive(ref, false);
+        requireNotBlocked(viewerId, target);
         boolean allowed = target.userId().equals(viewerId) || !target.isPrivate()
                 || follows.isFollowing(viewerId, target.userId());
         if (!allowed) {
@@ -222,8 +286,21 @@ public class GraphService {
 
     /** Usuário que existe e está ativo; senão 404 uniforme (não revela se a conta foi excluída). */
     private UserSnapshot resolveActive(UserRef ref, boolean lock) {
-        return find(ref, lock).filter(UserSnapshot::isActive)
-                .orElseThrow(() -> ApiException.notFound("usuario_nao_encontrado", "Usuário não encontrado"));
+        return find(ref, lock).filter(UserSnapshot::isActive).orElseThrow(GraphService::userNotFound);
+    }
+
+    /**
+     * Bloqueio entre quem consulta e o alvo, em QUALQUER sentido: 404 idêntico ao de usuário inexistente, para que ninguém
+     * descubra que foi bloqueado. Consultar a si mesmo nunca é bloqueio.
+     */
+    private void requireNotBlocked(UUID viewerId, UserSnapshot target) {
+        if (!viewerId.equals(target.userId()) && blocks.existsBetween(viewerId, target.userId())) {
+            throw userNotFound();
+        }
+    }
+
+    private static ApiException userNotFound() {
+        return ApiException.notFound("usuario_nao_encontrado", "Usuário não encontrado");
     }
 
     /** Usuário em qualquer estado (para desfazer vínculos de contas já excluídas). */
@@ -252,6 +329,10 @@ public class GraphService {
 
     private void rateLimit(UUID actorId) {
         rateLimiter.hit("follow:" + actorId, limits.followActionsPerHour(), Duration.ofHours(1));
+    }
+
+    private void blockRateLimit(UUID actorId) {
+        rateLimiter.hit("block:" + actorId, limits.blockActionsPerHour(), Duration.ofHours(1));
     }
 
     private static ApiException requestNotFound() {

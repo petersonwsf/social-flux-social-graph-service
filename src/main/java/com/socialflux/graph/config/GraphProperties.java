@@ -31,7 +31,9 @@ public record GraphProperties(
     public record Limits(
             @Min(1) int followActionsPerHour,
             @Min(1) long maxFollowing,
-            @Min(1) long maxPendingSent) {
+            @Min(1) long maxPendingSent,
+            @Min(1) int blockActionsPerHour,
+            @Min(1) long maxBlocks) {
     }
 
     /** Rotina que confere os contadores de {@code follow_stats} contra as linhas reais e corrige as divergências. */

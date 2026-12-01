@@ -16,7 +16,7 @@ public class FollowRepository {
     public record Counts(long followers, long following, long pending) {
     }
 
-    private static final String USER_COLUMNS = "u.user_id, u.username, u.display_name, u.avatar_key, "
+    static final String USER_COLUMNS ="u.user_id, u.username, u.display_name, u.avatar_key, "
             + "u.is_private, u.status, u.profile_version";
 
     private final JdbcClient jdbc;
@@ -108,41 +108,48 @@ public class FollowRepository {
 
     /**
      * Quem segue {@code userId} (mais recentes primeiro). {@code likePattern}, se informado, filtra por username ou nome
-     * (padrão {@code ILIKE} já com os curingas e o escape {@code \} aplicados por quem chama).
+     * (padrão {@code ILIKE} já com os curingas e o escape {@code \} aplicados por quem chama). Quem tem bloqueio com
+     * {@code viewerId} (em qualquer sentido) não aparece na lista.
      */
-    public List<Edge> followers(UUID userId, String likePattern, Cursor cursor, int limit) {
-        return edges("follow", "followee_id", "follower_id", userId, likePattern, cursor, limit);
+    public List<Edge> followers(UUID userId, UUID viewerId, String likePattern, Cursor cursor, int limit) {
+        return edges("follow", "followee_id", "follower_id", userId, viewerId, likePattern, cursor, limit);
     }
 
-    /** Quem {@code userId} segue (mais recentes primeiro); {@code likePattern} como em {@link #followers}. */
-    public List<Edge> following(UUID userId, String likePattern, Cursor cursor, int limit) {
-        return edges("follow", "follower_id", "followee_id", userId, likePattern, cursor, limit);
+    /** Quem {@code userId} segue (mais recentes primeiro); {@code viewerId} e {@code likePattern} como em {@link #followers}. */
+    public List<Edge> following(UUID userId, UUID viewerId, String likePattern, Cursor cursor, int limit) {
+        return edges("follow", "follower_id", "followee_id", userId, viewerId, likePattern, cursor, limit);
     }
 
     /** Solicitações RECEBIDAS por {@code userId}: o outro lado é quem pediu para seguir. */
     public List<Edge> receivedRequests(UUID userId, Cursor cursor, int limit) {
-        return edges("follow_request", "target_id", "requester_id", userId, null, cursor, limit);
+        return edges("follow_request", "target_id", "requester_id", userId, null, null, cursor, limit);
     }
 
     /** Solicitações ENVIADAS por {@code userId}: o outro lado é a conta privada que ele quer seguir. */
     public List<Edge> sentRequests(UUID userId, Cursor cursor, int limit) {
-        return edges("follow_request", "requester_id", "target_id", userId, null, cursor, limit);
+        return edges("follow_request", "requester_id", "target_id", userId, null, null, cursor, limit);
     }
 
     /**
      * Os nomes de tabela/coluna são constantes internas (nunca vêm do cliente); o texto da busca só entra como parâmetro
-     * vinculado.
+     * vinculado. {@code viewer}, se informado, esconde quem tem bloqueio com ele (solicitações não precisam: o bloqueio já
+     * as apaga).
      */
-    private List<Edge> edges(String table, String ownerColumn, String otherColumn, UUID owner, String likePattern,
-                             Cursor cursor, int limit) {
+    private List<Edge> edges(String table, String ownerColumn, String otherColumn, UUID owner, UUID viewer,
+                             String likePattern, Cursor cursor, int limit) {
         String sql = "select " + USER_COLUMNS + ", t.created_at as at from " + table + " t "
                 + "join user_snapshot u on u.user_id = t." + otherColumn + " "
                 + "where t." + ownerColumn + " = :owner and u.status = 'ACTIVE' "
+                + (viewer == null ? "" : "and not exists (select 1 from block b where "
+                + "(b.blocker_id = :viewer and b.blocked_id = u.user_id) or (b.blocker_id = u.user_id and b.blocked_id = :viewer)) ")
                 + (likePattern == null ? ""
                 : "and (u.username ilike :pattern escape '\\' or u.display_name ilike :pattern escape '\\') ")
                 + (cursor == null ? "" : "and (t.created_at, t." + otherColumn + ") < (:at, :id) ")
                 + "order by t.created_at desc, t." + otherColumn + " desc limit :limit";
         JdbcClient.StatementSpec spec = jdbc.sql(sql).param("owner", owner).param("limit", limit);
+        if (viewer != null) {
+            spec = spec.param("viewer", viewer);
+        }
         if (likePattern != null) {
             spec = spec.param("pattern", likePattern);
         }

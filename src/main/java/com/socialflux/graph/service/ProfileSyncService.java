@@ -1,6 +1,7 @@
 package com.socialflux.graph.service;
 
 import com.socialflux.events.EventEnvelope;
+import com.socialflux.graph.domain.BlockRepository;
 import com.socialflux.graph.domain.FollowRepository;
 import com.socialflux.graph.domain.SnapshotRepository;
 import com.socialflux.graph.domain.UserSnapshot;
@@ -21,7 +22,7 @@ import java.util.UUID;
  * mudança implica para o grafo:
  * <ul>
  *   <li>conta que vira PÚBLICA: todas as solicitações pendentes são aceitas automaticamente (D5);</li>
- *   <li>conta EXCLUÍDA: apaga arestas e solicitações dos dois lados e ajusta os contadores de quem ficou.</li>
+ *   <li>conta EXCLUÍDA: apaga arestas, solicitações e bloqueios dos dois lados e ajusta os contadores de quem ficou.</li>
  * </ul>
  * Cada evento traz {@code aggregateVersion}: versões iguais ou mais antigas que a gravada são ignoradas (duplicado ou fora de
  * ordem). Tipos desconhecidos também. Quem chama já garante a idempotência por id de mensagem (inbox).
@@ -38,12 +39,15 @@ public class ProfileSyncService {
 
     private final SnapshotRepository snapshots;
     private final FollowRepository follows;
+    private final BlockRepository blocks;
     private final FollowWriter writer;
     private final Clock clock;
 
-    public ProfileSyncService(SnapshotRepository snapshots, FollowRepository follows, FollowWriter writer, Clock clock) {
+    public ProfileSyncService(SnapshotRepository snapshots, FollowRepository follows, BlockRepository blocks,
+                              FollowWriter writer, Clock clock) {
         this.snapshots = snapshots;
         this.follows = follows;
+        this.blocks = blocks;
         this.writer = writer;
         this.clock = clock;
     }
@@ -112,6 +116,7 @@ public class ProfileSyncService {
             snapshots.insert(new UserSnapshot(id, "excluido-" + id, "", null, false, UserSnapshot.DELETED, version), now());
         }
         follows.purge(id);
+        blocks.purge(id);
     }
 
     private void acceptAllPending(UUID targetId) {

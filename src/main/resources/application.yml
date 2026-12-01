@@ -70,6 +70,8 @@ graph:
     follow-actions-per-hour: ${GRAPH_FOLLOW_RATE_PER_HOUR:60}
     max-following: ${GRAPH_MAX_FOLLOWING:7500}
     max-pending-sent: ${GRAPH_MAX_PENDING_SENT:1000}
+    block-actions-per-hour: ${GRAPH_BLOCK_RATE_PER_HOUR:60}
+    max-blocks: ${GRAPH_MAX_BLOCKS:500}
   reconciler:
     # Rede de segurança: recalcula por count(*) os contadores (seguidores, seguidos, pendentes) e corrige os que divergem.
     enabled: ${GRAPH_RECONCILER_ENABLED:true}
